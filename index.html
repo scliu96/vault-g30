@@ -492,9 +492,9 @@
     return crypto.subtle.decrypt({ name: "AES-GCM", iv }, cryptoKey, ct);
   }
 
-  // Preload single encrypted vault.bin silently while on lock screen
-  let vaultPromise = fetch("vault.bin").then(async r => {
-    if (!r.ok) throw new Error("Vault load failed");
+  // Stage 1: Fetch tiny core.bin (~230KB: header + metadata + cover) immediately for instant unlock!
+  let corePromise = fetch("core.bin").then(async r => {
+    if (!r.ok) throw new Error("Core vault load failed");
     const ab = await r.arrayBuffer();
     const dv = new DataView(ab);
     const hLen = dv.getUint32(0, false);
@@ -503,9 +503,23 @@
     return { header, payload };
   });
 
-  let activePayload = null;
+  // Stage 2: Background bundles (started once unlocked, or kicked off after core finishes)
+  let galleryPromise = null;
+  let bgmPromise = null;
+  function ensureGallery() {
+    if (!galleryPromise) galleryPromise = fetch("gallery.bin").then(r => r.arrayBuffer()).then(ab => new Uint8Array(ab));
+    return galleryPromise;
+  }
+  function ensureBgm() {
+    if (!bgmPromise) bgmPromise = fetch("bgm.bin").then(r => r.arrayBuffer()).then(ab => new Uint8Array(ab));
+    return bgmPromise;
+  }
+  // Quietly start downloading gallery & bgm right after core finishes so they are warm by the time she flips!
+  corePromise.then(() => { ensureBgm(); ensureGallery(); }).catch(() => {});
+
+  let activeCorePayload = null;
   async function unlockVaultWithPin(pin) {
-    const { header, payload } = await vaultPromise;
+    const { header, payload } = await corePromise;
     for (const slot of header.slots) {
       try {
         const kek = await deriveKek(pin, b64ToBytes(slot.s), header.iter);
@@ -514,7 +528,7 @@
         const metaSlice = payload.subarray(header.meta.o, header.meta.o + header.meta.l);
         const metaPlain = await aesDecryptBytes(dek, metaSlice);
         const data = JSON.parse(new TextDecoder().decode(metaPlain));
-        activePayload = payload;
+        activeCorePayload = payload;
         return { dek, data };
       } catch (_) {}
     }
@@ -530,9 +544,13 @@
     if (blobCache.has(logicalPath)) return blobCache.get(logicalPath);
     if (inflight.has(logicalPath)) return inflight.get(logicalPath);
     const info = activeAssetMap[logicalPath];
-    if (!info || !activeDek || !activePayload) return "";
+    if (!info || !activeDek) return "";
     const p = (async () => {
-      const slice = activePayload.subarray(info.o, info.o + info.l);
+      let srcBytes;
+      if (info.b === "core") srcBytes = activeCorePayload;
+      else if (info.b === "gallery") srcBytes = await ensureGallery();
+      else if (info.b === "bgm") srcBytes = await ensureBgm();
+      const slice = srcBytes.subarray(info.o, info.o + info.l);
       const plain = await aesDecryptBytes(activeDek, slice);
       const url = URL.createObjectURL(new Blob([plain], { type: info.m }));
       blobCache.set(logicalPath, url);
